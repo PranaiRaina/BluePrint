@@ -389,6 +389,39 @@ def _convert_and_redact(file_content: bytes) -> tuple[str, int, str | None]:
     return full_text, token_count, remove_pii(full_text)
 
 
+async def _stage_holdings(clean_text: str, filename: str, user_id: str) -> None:
+    """Extraction Hook (Human-in-the-Loop): stage holdings as pending."""
+    try:
+        extracted_holdings = await extract_holdings_from_text(clean_text)
+        if extracted_holdings:
+            print(f"Extraction Hook Found {len(extracted_holdings)} items")
+
+            # Save to Supabase holdings table (user-scoped)
+            from ManagerAgent.holdings_db import upsert_holding
+
+            for item in extracted_holdings:
+                item["source_doc"] = filename
+                item["status"] = "pending"  # pending until the user confirms
+                await asyncio.to_thread(upsert_holding, user_id, item)
+
+    except Exception as e:
+        print(f"Extraction Hook Failed: {e}")
+
+
+async def _metadata_chunks_summaries(clean_text: str):
+    """(metadata, chunks, summaries). Summaries depend on metadata."""
+    # Document metadata - type, issuer, period. Never embedded.
+    meta = await extract_document_metadata(clean_text)
+
+    # Chunk on structure
+    chunks = split_markdown(clean_text)
+    if not chunks:
+        return meta, [], []
+
+    # One summary per chunk - the only text embedded alongside it
+    return meta, chunks, await summarize_chunks(chunks, meta)
+
+
 async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
     """
     Ingest a PDF from memory: Hash -> Check Duplicate (scoped) -> Load -> PII Clean -> Summary -> Chunk -> Embed -> Store (scoped)
@@ -429,33 +462,17 @@ async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
                 f"(limit {MAX_DOCUMENT_TOKENS:,}). Please split it and re-upload."
             )
 
-        # 4. Extraction Hook (Human-in-the-Loop)
-        try:
-            extracted_holdings = await extract_holdings_from_text(clean_text)
-            if extracted_holdings:
-                print(f"Extraction Hook Found {len(extracted_holdings)} items")
-
-                # Save to Supabase holdings table (user-scoped)
-                from ManagerAgent.holdings_db import upsert_holding
-
-                for item in extracted_holdings:
-                    item["source_doc"] = filename
-                    item["status"] = "pending"  # pending until the user confirms
-                    await asyncio.to_thread(upsert_holding, user_id, item)
-
-        except Exception as e:
-            print(f"Extraction Hook Failed: {e}")
-
-        # 5. Document metadata - type, issuer, period. Never embedded.
-        meta = await extract_document_metadata(clean_text)
-
-        # 6. Chunk on structure
-        chunks = split_markdown(clean_text)
+        # 4-7. Holdings extraction needs only the redacted text; summaries need
+        # the metadata. The two chains share nothing, so they run concurrently:
+        # the LLM critical path is max(holdings, metadata -> summaries) instead
+        # of their sum. Neither branch raises (both catch and fall back), so
+        # gather never abandons a half-finished sibling.
+        _, (meta, chunks, summaries) = await asyncio.gather(
+            _stage_holdings(clean_text, filename, user_id),
+            _metadata_chunks_summaries(clean_text),
+        )
         if not chunks:
             return "No text found in PDF."
-
-        # 7. One summary per chunk - the only text embedded alongside it
-        summaries = await summarize_chunks(chunks, meta)
 
         base_metadata = {
             "file_hash": file_hash,

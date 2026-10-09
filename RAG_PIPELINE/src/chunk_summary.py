@@ -5,6 +5,8 @@ this summary is the only path by which a document's period reaches the vector.
 That is why the prompt requires it and why the failure fallback carries it too.
 """
 
+import asyncio
+
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel, Field
 
@@ -14,6 +16,10 @@ from .llm_retry import with_retry
 
 MAX_SUMMARY_WORDS = 20
 SUMMARY_BATCH_SIZE = 25
+# Batches in flight per document. The 50k-token document cap means at most
+# ~5 batches, so 4 puts nearly every document in one round while bounding the
+# burst a single upload can send at the Gemini rate limit.
+SUMMARY_MAX_CONCURRENCY = 4
 
 
 class ChunkSummaries(BaseModel):
@@ -106,13 +112,24 @@ async def _summarize_batch(chunks: list[str], meta: DocumentMetadata) -> list[st
 async def summarize_chunks(
     chunks: list[str], meta: DocumentMetadata
 ) -> list[str]:
-    """One summary per chunk, generated in batches of SUMMARY_BATCH_SIZE."""
-    summaries: list[str] = []
-    for start in range(0, len(chunks), SUMMARY_BATCH_SIZE):
+    """One summary per chunk, generated in batches of SUMMARY_BATCH_SIZE.
+
+    Batches are independent, so they run concurrently (at most
+    SUMMARY_MAX_CONCURRENCY at once). gather returns results in submission
+    order, so summaries stay aligned with chunks however the calls finish.
+    """
+    limit = asyncio.Semaphore(SUMMARY_MAX_CONCURRENCY)
+
+    async def summarize(start: int) -> list[str]:
         batch = chunks[start : start + SUMMARY_BATCH_SIZE]
-        try:
-            summaries.extend(await _summarize_batch(batch, meta))
-        except Exception as e:
-            print(f"Chunk Summary Warning (batch at {start}): {e}")
-            summaries.extend(fallback_summary(meta) for _ in batch)
-    return summaries
+        async with limit:
+            try:
+                return await _summarize_batch(batch, meta)
+            except Exception as e:
+                print(f"Chunk Summary Warning (batch at {start}): {e}")
+                return [fallback_summary(meta) for _ in batch]
+
+    batches = await asyncio.gather(
+        *(summarize(start) for start in range(0, len(chunks), SUMMARY_BATCH_SIZE))
+    )
+    return [summary for batch in batches for summary in batch]
