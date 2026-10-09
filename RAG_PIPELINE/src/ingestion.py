@@ -1,5 +1,7 @@
+import asyncio
 import os
 import hashlib
+import tempfile
 from .chunk_summary import summarize_chunks
 from .chunking import MAX_DOCUMENT_TOKENS, count_tokens, split_markdown
 from .convert import to_markdown
@@ -363,6 +365,30 @@ async def extract_holdings_from_text(text: str) -> list:
         return []
 
 
+def _convert_and_redact(file_content: bytes) -> tuple[str, int, str | None]:
+    """PDF bytes -> (markdown, token count, redacted markdown).
+
+    Redacted text is None when the document is over MAX_DOCUMENT_TOKENS, so an
+    oversize upload skips the redaction pass entirely. Synchronous and
+    CPU-bound: call through asyncio.to_thread.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(file_content)
+        tmp_path = tmp.name
+    try:
+        full_text = to_markdown(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    token_count = count_tokens(full_text)
+    if token_count > MAX_DOCUMENT_TOKENS:
+        return full_text, token_count, None
+    # 3. PII Cleaning. Runs before every LLM call in the caller, so no model
+    # sees unredacted text.
+    return full_text, token_count, remove_pii(full_text)
+
+
 async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
     """
     Ingest a PDF from memory: Hash -> Check Duplicate (scoped) -> Load -> PII Clean -> Summary -> Chunk -> Embed -> Store (scoped)
@@ -374,37 +400,34 @@ async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
         vectorstore = get_vectorstore()
         supabase = get_supabase_client()
 
+        # Everything below that is not awaited runs via asyncio.to_thread.
+        # This coroutine runs on the server's only event loop: a synchronous
+        # Supabase call, pymupdf conversion or spaCy pass here freezes every
+        # other request on the worker - including in-flight SSE chat streams -
+        # for its full duration (seconds per page under OCR).
+
         # Check if hash exists in metadata FOR THIS USER
-        response = supabase.table("documents").select("id").contains("metadata", {"file_hash": file_hash, "user_id": user_id}).limit(1).execute()
+        response = await asyncio.to_thread(
+            supabase.table("documents").select("id").contains("metadata", {"file_hash": file_hash, "user_id": user_id}).limit(1).execute
+        )
 
         if response.data:
             return f"Duplicate detected for user. {filename} already indexed."
 
-        # 1. Convert to markdown
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            tmp.write(file_content)
-            tmp_path = tmp.name
-
-        try:
-            full_text = to_markdown(tmp_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        # 1-3. Convert, size-check, redact. CPU-bound; one thread hop for all
+        # three. The GIL still serialises them against other Python work, but
+        # the interpreter switches threads every 5ms, so the loop keeps serving.
+        full_text, token_count, clean_text = await asyncio.to_thread(
+            _convert_and_redact, file_content
+        )
 
         # 2. Size limit. Reject rather than truncate - half a statement in the
         # index, with nothing marking the rest missing, is worse than no ingest.
-        token_count = count_tokens(full_text)
-        if token_count > MAX_DOCUMENT_TOKENS:
+        if clean_text is None:
             return (
                 f"Document too large: {token_count:,} tokens "
                 f"(limit {MAX_DOCUMENT_TOKENS:,}). Please split it and re-upload."
             )
-
-        # 3. PII Cleaning. Runs before every LLM call below, so no model sees
-        # unredacted text.
-        clean_text = remove_pii(full_text)
 
         # 4. Extraction Hook (Human-in-the-Loop)
         try:
@@ -418,7 +441,7 @@ async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
                 for item in extracted_holdings:
                     item["source_doc"] = filename
                     item["status"] = "pending"  # pending until the user confirms
-                    upsert_holding(user_id, item)
+                    await asyncio.to_thread(upsert_holding, user_id, item)
 
         except Exception as e:
             print(f"Extraction Hook Failed: {e}")
@@ -455,8 +478,11 @@ async def process_pdf_scoped(filename: str, file_content: bytes, user_id: str):
             for i, summary in enumerate(summaries)
         ]
 
-        # 8. Embed & Store
-        retry_sync(vectorstore.add_texts, texts=texts, metadatas=metadatas)
+        # 8. Embed & Store. retry_sync backs off with time.sleep, so on the
+        # loop a failed embed would also stall it for the backoff.
+        await asyncio.to_thread(
+            retry_sync, vectorstore.add_texts, texts=texts, metadatas=metadatas
+        )
 
         return f"Successfully processed {len(texts)} chunks for {filename}"
 
