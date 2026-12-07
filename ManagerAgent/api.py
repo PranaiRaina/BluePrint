@@ -638,8 +638,11 @@ async def upload_document(
 
         # Check if bucket exists/create logic is handled in Dashboard,
         # but here we just upload to 'rag-documents' bucket
-        supabase.storage.from_("rag-documents").upload(
-            path=storage_path, file=file_content, file_options={"upsert": "true"}
+        # to_thread: supabase-py's storage client is synchronous HTTP; called
+        # directly it would block the event loop for the whole PUT.
+        await asyncio.to_thread(
+            supabase.storage.from_("rag-documents").upload,
+            path=storage_path, file=file_content, file_options={"upsert": "true"},
         )
 
         # 3. Process with Ingestion Pipeline for RAG
